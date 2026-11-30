@@ -19,7 +19,10 @@
 #include <securec.h>
 #include <fstream>
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <sstream>
+#include <string_view>
 #include "usb_manager.h"
 #include "usb_errors.h"
 #include "usb_ipp_manager.h"
@@ -436,21 +439,146 @@ bool IppUsbManager::SaveIppUsbPrinterState(const std::string& uri, const Printer
     return false;
 }
 
-void IppUsbManager::RemoveHttpHeader(std::vector<uint8_t>& readTempBuffer)
+static bool HasChunkedEncoding(std::string_view header)
 {
-    auto it = std::search(
-        readTempBuffer.begin(), readTempBuffer.end(),
-        reinterpret_cast<const uint8_t*>("\r\n\r\n"),
-        reinterpret_cast<const uint8_t*>("\r\n\r\n") + 4
-    );
-    if (it != readTempBuffer.end()) {
-        readTempBuffer.erase(readTempBuffer.begin(), it + INDEX_4);
+    std::string fields(header);
+    std::transform(fields.begin(), fields.end(), fields.begin(), [](unsigned char ch) { return std::tolower(ch); });
+    constexpr std::string_view name = "\r\ntransfer-encoding:";
+    const auto field = fields.find(name);
+    if (field == std::string::npos) {
+        return false;
     }
+    std::string_view value(fields);
+    value.remove_prefix(field + name.size());
+    value = value.substr(0, value.find("\r\n"));
+    const auto start = value.find_first_not_of(" \t");
+    const auto end = value.find_last_not_of(" \t");
+    return start != std::string_view::npos && value.substr(start, end - start + 1) == "chunked";
+}
+
+static bool ReadChunkSize(std::string_view& data, size_t& length)
+{
+    const auto lineEnd = data.find("\r\n");
+    if (lineEnd == std::string_view::npos) {
+        return false;
+    }
+    auto size = data.substr(0, lineEnd);
+    data.remove_prefix(lineEnd + 2);
+    size = size.substr(0, size.find(';'));
+    size = size.substr(0, size.find_last_not_of(" \t") + 1);
+    if (size.empty()) {
+        return false;
+    }
+    const char* end = size.data() + size.size();
+    const auto result = std::from_chars(size.data(), end, length, 16);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+static bool ReadChunk(std::string_view& data, std::vector<uint8_t>& body, size_t& length)
+{
+    if (!ReadChunkSize(data, length)) {
+        return false;
+    }
+    if (length == 0) {
+        return true;
+    }
+    if (length > data.size() || data.substr(length, 2) != "\r\n") {
+        return false;
+    }
+    body.insert(body.end(), data.begin(), data.begin() + length);
+    data.remove_prefix(length + 2);
+    return true;
+}
+
+static std::vector<uint8_t> DecodeChunks(std::string_view data)
+{
+    std::vector<uint8_t> body;
+    size_t length = 0;
+    while (ReadChunk(data, body, length)) {
+        if (length != 0) {
+            continue;
+        }
+        // The empty line after the optional trailers terminates the response.
+        if (data.substr(0, 2) == "\r\n" || data.find("\r\n\r\n") != std::string_view::npos) {
+            return body;
+        }
+        break;
+    }
+    return {};
+}
+
+static std::string_view GetHttpStatusCode(std::string_view header)
+{
+    auto line = header.substr(0, header.find("\r\n"));
+    const auto space = line.find(' ');
+    if (space == std::string_view::npos) {
+        return {};
+    }
+    line.remove_prefix(space + 1);
+    const auto code = line.substr(0, line.find(' '));
+    if (code.size() != 3 || code.find_first_not_of("0123456789") != std::string_view::npos) {
+        return {};
+    }
+    return code;
+}
+
+static bool ReadFinalHttpHeader(std::string_view& response, std::string_view& header)
+{
+    while (response.substr(0, 5) == "HTTP/") {
+        const auto end = response.find("\r\n\r\n");
+        if (end == std::string_view::npos) {
+            return false;
+        }
+        header = response.substr(0, end + 2);
+        response.remove_prefix(end + INDEX_4);
+        const auto code = GetHttpStatusCode(header);
+        if (code == "101") {
+            return false; // The IPP status request does not negotiate a protocol switch.
+        }
+        if (code.substr(0, 1) != "1") {
+            return true;
+        }
+    }
+    header = {}; // A printer may return raw IPP without a final HTTP header.
+    return true;
+}
+
+static std::vector<uint8_t> GetIppBody(std::string_view response)
+{
+    std::string_view header;
+    if (!ReadFinalHttpHeader(response, header)) {
+        return {};
+    }
+    if (!header.empty() && HasChunkedEncoding(header)) {
+        return DecodeChunks(response);
+    }
+    return {response.begin(), response.end()};
+}
+
+std::optional<bool> IppUsbManager::ProcessResponsePacket(std::string& response, const std::vector<uint8_t>& packet,
+    PrinterStatus& printerStatus)
+{
+    if (packet.size() > READ_BUFFER_SIZE) {
+        fprintf(stderr, "DEBUG: USB_MONITOR ProcessDataFromDevice fail\n");
+        return false;
+    }
+    if (packet.empty()) {
+        return std::nullopt;
+    }
+    response.append(packet.begin(), packet.end());
+    auto body = GetIppBody(response);
+    if (!body.empty() && ParseIppResponse(body, printerStatus)) {
+        fprintf(stderr, "DEBUG: USB_MONITOR ProcessDataFromDevice success\n");
+        return true;
+    }
+    return std::nullopt;
 }
 
 bool IppUsbManager::ProcessDataFromDevice(const std::string& uri, PrinterStatus& printerStatus)
 {
     constexpr int32_t MAX_TIME = 50;
+    // ponytail: Reparse at most 50 USB packets; a larger read budget would warrant streaming decoding.
+    std::string response;
     for (int32_t readCount = 0; readCount < MAX_TIME; readCount++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(USB_WRITE_INTERVAL));
         std::vector<uint8_t> readTempBuffer(READ_BUFFER_SIZE);
@@ -459,13 +587,9 @@ bool IppUsbManager::ProcessDataFromDevice(const std::string& uri, PrinterStatus&
             fprintf(stderr, "DEBUG: USB_MONITOR BulkTransferRead fail, ret = %d\n", readFromUsbRes);
             break;
         }
-        RemoveHttpHeader(readTempBuffer);
-        if (readTempBuffer.empty()) {
-            continue;
-        }
-        if (ParseIppResponse(readTempBuffer, printerStatus)) {
-            fprintf(stderr, "DEBUG: USB_MONITOR ProcessDataFromDevice success\n");
-            return true;
+        const auto result = ProcessResponsePacket(response, readTempBuffer, printerStatus);
+        if (result.has_value()) {
+            return result.value();
         }
     }
     fprintf(stderr, "DEBUG: USB_MONITOR ProcessDataFromDevice fail\n");

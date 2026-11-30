@@ -21,6 +21,7 @@
 #include <string>
 #include <mutex>
 #include <atomic>
+#include <optional>
 #include "usb_srv_client.h"
 #include "v1_0/iusb_interface.h"
 #include "usb_monitor.h"
@@ -90,6 +91,8 @@ private:
     ~IppUsbManager();
 
     bool FindUsbPrinter(UsbDevice& device, const std::string& uri);
+    std::optional<bool> ProcessResponsePacket(std::string& response, const std::vector<uint8_t>& packet,
+        PrinterStatus& printerStatus);
     bool ProcessDataFromDevice(const std::string& uri, PrinterStatus& printerStatus);
     bool QueryPrinterStatus(const std::string& uri, PrinterStatus& printerStatus);
     MonitorVerdict CheckMonitorVerdict(const PrinterStatus& printerStatus, int32_t& sentRounds,
@@ -102,7 +105,6 @@ private:
     std::vector<uint8_t> BuildIppRequest();
     static ssize_t ReadFromBuffer(void* ctx, void* data, size_t len);
     static ssize_t WriteToBuffer(void* ctx, const void* data, size_t len);
-    void RemoveHttpHeader(std::vector<uint8_t>& readTempBuffer);
     void ReportPrinterState(bool& isPrinterStarted, PrinterStatus& printerStatus, MonitorPrinterCallback callback);
     void SetPrinterStateReasons(PrinterStatus& printerStatus);
     bool SaveIppUsbPrinterState(const std::string& uri, const PrinterStatus& printerStatus);
