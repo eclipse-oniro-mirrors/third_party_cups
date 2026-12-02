@@ -1,0 +1,567 @@
+diff --git a/backend/backend-private.h b/backend/backend-private.h
+index 72b454a..779dcd9 100644
+--- a/backend/backend-private.h
++++ b/backend/backend-private.h
+@@ -300,12 +300,21 @@ extern "C" {
+ typedef int (*_cups_sccb_t)(int print_fd, int device_fd, int snmp_fd,
+ 			    http_addr_t *addr, int use_bc);
+ 
++typedef struct backend_offline_state_s
++{
++    time_t offline_since;    /* First network failure, 0 when online */
++    int error;               /* Most recent network error */
++    int reported;            /* Has this outage been reported? */
++} backend_offline_state_t;
++
+ 
+ /*
+  * Prototypes...
+  */
+ 
+ extern void		backendCheckSideChannel(int snmp_fd, http_addr_t *addr);
++extern void backendNetworkOffline(backend_offline_state_t *state,
++    time_t offline_since, int error);
+ extern int		backendDrainOutput(int print_fd, int device_fd);
+ extern int		backendGetDeviceID(int fd, char *device_id,
+ 			                   int device_id_size,
+diff --git a/backend/ipp.c b/backend/ipp.c
+index b6d1e7a..d9d94c4 100644
+--- a/backend/ipp.c
++++ b/backend/ipp.c
+@@ -129,6 +129,7 @@ static const char * const remote_job_states[] =
+ };
+ static _cups_mutex_t	report_mutex = _CUPS_MUTEX_INITIALIZER;
+ 					/* Mutex to control access */
++static backend_offline_state_t offline_state; /* Continuous offline tracking */
+ static int		num_attr_cache = 0;
+ 					/* Number of cached attributes */
+ static cups_option_t	*attr_cache = NULL;
+@@ -168,6 +169,8 @@ static const char	*password_cb(const char *prompt, http_t *http,
+ 			             int *user_data);
+ static const char	*quote_string(const char *s, char *q, size_t qsize);
+ static void		report_attr(ipp_attribute_t *attr);
++static void report_network_result(http_t *http, ipp_t *response);
++static void report_offline(time_t offline_since, int error);
+ static void		report_printer_state(ipp_t *ipp);
+ #if defined(HAVE_GSSAPI) && defined(HAVE_XPC)
+ static int		run_as_user(char *argv[], uid_t uid,
+@@ -729,6 +732,8 @@ main(int  argc,				/* I - Number of command-line args */
+     {
+       int error = errno;		/* Connection error */
+ 
++      report_offline(time(NULL), error);
++
+       if (http->status == HTTP_STATUS_CUPS_PKI_ERROR)
+ 	update_reasons(NULL, "+cups-certificate-error");
+ 
+@@ -759,9 +764,10 @@ main(int  argc,				/* I - Number of command-line args */
+         return (CUPS_BACKEND_FAILED);
+       }
+ 
+-      fprintf(stderr, "DEBUG: Connection error: %s\n", strerror(errno));
++      fprintf(stderr, "DEBUG: Connection error: %s\n", strerror(error));
+ 
+-      if (errno == ECONNREFUSED || errno == EHOSTDOWN || errno == EHOSTUNREACH || errno == ETIMEDOUT || errno == ENOTCONN)
++      if (error == ECONNREFUSED || error == EHOSTDOWN ||
++          error == EHOSTUNREACH || error == ETIMEDOUT || error == ENOTCONN)
+       {
+         if (contimeout && (time(NULL) - start_time) > contimeout)
+ 	{
+@@ -811,6 +817,8 @@ main(int  argc,				/* I - Number of command-line args */
+   }
+   while (http->fd < 0);
+ 
++  report_offline(0, 0);
++
+   if (job_canceled)
+     return (CUPS_BACKEND_OK);
+ 
+@@ -959,6 +967,7 @@ main(int  argc,				/* I - Number of command-line args */
+     }
+ 
+     supported  = cupsDoRequest(http, request, resource);
++    report_network_result(http, supported);
+     ipp_status = cupsLastError();
+ 
+     fprintf(stderr, "DEBUG: Get-Printer-Attributes: %s (%s)\n",
+@@ -1520,6 +1529,7 @@ main(int  argc,				/* I - Number of command-line args */
+ 			  media_col_sup, doc_handling_sup, print_color_mode_sup, print_scaling_sup);
+ 
+     response = cupsDoRequest(http, request, resource);
++    report_network_result(http, response);
+ 
+     ipp_status = cupsLastError();
+ 
+@@ -1747,6 +1757,7 @@ main(int  argc,				/* I - Number of command-line args */
+       ippDelete(request);
+     }
+ 
++    report_network_result(http, response);
+     ipp_status = cupsLastError();
+ 
+     fprintf(stderr, "DEBUG: %s: %s (%s)\n",
+@@ -1941,6 +1952,7 @@ main(int  argc,				/* I - Number of command-line args */
+ 
+ 	response = cupsGetResponse(http, resource);
+ 	ippDelete(request);
++        report_network_result(http, response);
+ 
+ 	fprintf(stderr, "DEBUG: Send-Document: %s (%s)\n", ippErrorString(cupsLastError()), cupsLastErrorString());
+         debug_attributes(response);
+@@ -2129,6 +2141,7 @@ main(int  argc,				/* I - Number of command-line args */
+ 
+       nic != NULL ? httpReconnect3(http, 30000, NULL, nic) : httpReconnect2(http, 30000, NULL);
+       response   = cupsDoRequest(http, request, resource);
++      report_network_result(http, response);
+       ipp_status = cupsLastError();
+ 
+       if (ipp_status == IPP_STATUS_ERROR_NOT_FOUND || ipp_status == IPP_STATUS_ERROR_NOT_POSSIBLE)
+@@ -2481,7 +2494,10 @@ check_printer_state(
+   fprintf(stderr, "DEBUG: IPP/%d.%d %s #%d\n", version / 10, version % 10, ippOpString(ippGetOperation(request)), ippGetRequestId(request));
+   debug_attributes(request);
+ 
+-  if ((response = cupsDoRequest(http, request, resource)) != NULL)
++  response = cupsDoRequest(http, request, resource);
++  report_network_result(http, response);
++
++  if (response != NULL)
+   {
+     report_printer_state(response);
+ 
+@@ -2618,10 +2634,22 @@ monitor_printer(
+     */
+ 
+     if (httpGetFd(http) < 0)
+-      monitor->nic != NULL ? httpReconnect3(http, 30000, NULL, monitor->nic) : httpReconnect2(http, 30000, NULL);
++    {
++      int reconnect_status;
++
++      if (monitor->nic != NULL)
++        reconnect_status = httpReconnect3(http, 30000, NULL, monitor->nic);
++      else
++        reconnect_status = httpReconnect2(http, 30000, NULL);
++
++      if (reconnect_status)
++        report_offline(httpGetActivity(http), httpError(http));
++    }
+ 
+     if (httpGetFd(http) >= 0)
+     {
++      report_offline(0, 0);
++
+      /*
+       * Connected, so check on the printer state...
+       */
+@@ -2670,6 +2698,7 @@ monitor_printer(
+       */
+ 
+       response = cupsDoRequest(http, request, monitor->resource);
++      report_network_result(http, response);
+ 
+       fprintf(stderr, "DEBUG: (monitor) %s: %s (%s)\n", ippOpString(job_op),
+ 	      ippErrorString(cupsLastError()), cupsLastErrorString());
+@@ -2682,7 +2711,7 @@ monitor_printer(
+ 	if ((attr = ippFindAttribute(response, "job-state",
+ 				     IPP_TAG_ENUM)) != NULL)
+ 	  monitor->job_state = (ipp_jstate_t)attr->values[0].integer;
+-	else
++        else if (response || httpGetStatus(http) != HTTP_STATUS_ERROR)
+ 	  monitor->job_state = IPP_JSTATE_COMPLETED;
+       }
+       else if (response)
+@@ -3595,6 +3624,33 @@ sigterm_handler(int sig)		/* I - Signal */
+ }
+ 
+ 
++/*
++ * 'report_network_result()' - Update offline tracking after an IPP request.
++ */
++
++static void
++report_network_result(http_t *http, ipp_t *response)
++{
++    if (response || httpGetStatus(http) != HTTP_STATUS_ERROR)
++        report_offline(0, 0);
++    else
++        report_offline(httpGetActivity(http), httpError(http));
++}
++
++
++/*
++ * 'report_offline()' - Serialize offline tracking between both IPP threads.
++ */
++
++static void
++report_offline(time_t offline_since, int error)
++{
++    _cupsMutexLock(&report_mutex);
++    backendNetworkOffline(&offline_state, offline_since, error);
++    _cupsMutexUnlock(&report_mutex);
++}
++
++
+ /*
+  * 'timeout_cb()' - Handle HTTP timeouts.
+  */
+@@ -3603,9 +3659,11 @@ static int				/* O - 1 to continue, 0 to cancel */
+ timeout_cb(http_t *http,		/* I - Connection to server (unused) */
+            void   *user_data)		/* I - User data (unused) */
+ {
+-  (void)http;
+   (void)user_data;
+ 
++  if (!job_canceled)
++    report_offline(httpGetActivity(http), ETIMEDOUT);
++
+   return (!job_canceled);
+ }
+ 
+diff --git a/backend/lpd.c b/backend/lpd.c
+index 989986b..211e816 100644
+--- a/backend/lpd.c
++++ b/backend/lpd.c
+@@ -40,6 +40,7 @@
+ 
+ static char	tmpfilename[1024] = "";	/* Temporary spool file name */
+ static int	abort_job = 0;		/* Non-zero if we get SIGTERM */
++static backend_offline_state_t offline_state; /* Continuous offline tracking */
+ 
+ 
+ /*
+@@ -678,9 +679,14 @@ lpd_command(int  fd,		/* I - Socket connection to LPD host */
+ 
+   if (recv(fd, &status, 1, 0) < 1)
+   {
++    int error = errno;
++
++    backendNetworkOffline(&offline_state, time(NULL), error);
+     _cupsLangPrintFilter(stderr, "WARNING", _("The printer did not respond."));
+-    status = (char)errno;
++    status = (char)error;
+   }
++  else
++    backendNetworkOffline(&offline_state, 0, 0);
+ 
+   fprintf(stderr, "DEBUG: lpd_command returning %d\n", status);
+ 
+@@ -836,6 +842,8 @@ lpd_queue(const char      *hostname,	/* I - Host to connect to */
+       error = errno;
+       close(fd);
+ 
++      backendNetworkOffline(&offline_state, time(NULL), error);
++
+       if (addr->next)
+         continue;
+ 
+@@ -863,7 +871,8 @@ lpd_queue(const char      *hostname,	/* I - Host to connect to */
+ 
+       fprintf(stderr, "DEBUG: Connection error: %s\n", strerror(error));
+ 
+-      if (errno == ECONNREFUSED || errno == EHOSTDOWN || errno == EHOSTUNREACH || errno == ETIMEDOUT || errno == ENOTCONN)
++      if (error == ECONNREFUSED || error == EHOSTDOWN ||
++          error == EHOSTUNREACH || error == ETIMEDOUT || error == ENOTCONN)
+       {
+         if (contimeout && (time(NULL) - start_time) > contimeout)
+ 	{
+@@ -914,6 +923,8 @@ lpd_queue(const char      *hostname,	/* I - Host to connect to */
+       }
+     }
+ 
++    backendNetworkOffline(&offline_state, 0, 0);
++
+    /*
+     * Set the timeout...
+     */
+@@ -1069,10 +1080,15 @@ lpd_queue(const char      *hostname,	/* I - Host to connect to */
+       {
+         if (read(fd, &status, 1) < 1)
+ 	{
++          int error = errno;
++
++          backendNetworkOffline(&offline_state, time(NULL), error);
+ 	  _cupsLangPrintFilter(stderr, "WARNING",
+ 	                       _("The printer did not respond."));
+-	  status = (char)errno;
++          status = (char)error;
+ 	}
++        else
++          backendNetworkOffline(&offline_state, 0, 0);
+       }
+ 
+       if (status != 0)
+@@ -1201,10 +1217,15 @@ lpd_queue(const char      *hostname,	/* I - Host to connect to */
+       {
+         if (read(fd, &status, 1) < 1)
+ 	{
++          int error = errno;
++
++          backendNetworkOffline(&offline_state, time(NULL), error);
+ 	  _cupsLangPrintFilter(stderr, "WARNING",
+ 			       _("The printer did not respond."));
+-	  status = (char)errno;
++          status = (char)error;
+ 	}
++        else
++          backendNetworkOffline(&offline_state, 0, 0);
+       }
+ 
+       if (status != 0)
+@@ -1276,9 +1297,16 @@ lpd_write(int     lpd_fd,		/* I - LPD socket */
+   }
+ 
+   if (bytes < 0)
++  {
++    int error = errno;
++
++    if (!abort_job)
++      backendNetworkOffline(&offline_state, time(NULL), error);
+     return (-1);
+-  else
+-    return (total);
++  }
++
++  backendNetworkOffline(&offline_state, 0, 0);
++  return (total);
+ }
+ 
+ 
+diff --git a/backend/network.c b/backend/network.c
+index 064975b..14aa2d6 100644
+--- a/backend/network.c
++++ b/backend/network.c
+@@ -41,6 +41,59 @@ backendCheckSideChannel(
+ }
+ 
+ 
++/*
++ * 'backendNetworkOffline()' - Report an outage that has lasted 30 seconds.
++ *
++ * Pass 0 for offline_since when the printer is reachable again.  Otherwise,
++ * pass the time at which the current failure was first detected.
++ */
++
++void
++backendNetworkOffline(backend_offline_state_t *state, time_t offline_since, int error)
++{
++    int saved_errno = errno;
++    time_t now;
++
++    if (!offline_since)
++    {
++        state->offline_since = 0;
++        state->error = 0;
++        state->reported = 0;
++        errno = saved_errno;
++        return;
++    }
++
++    now = time(NULL);
++    if (!state->offline_since || offline_since < state->offline_since)
++        state->offline_since = offline_since;
++    if (now < state->offline_since)
++        state->offline_since = now;
++    if (error)
++        state->error = error;
++
++    if (state->reported || now - state->offline_since < 30)
++    {
++        errno = saved_errno;
++        return;
++    }
++
++    state->reported = 1;
++    if (state->error)
++    {
++        _cupsLangPrintFilter(stderr, "ERROR",
++                             _("The printer has been offline for at least 30 seconds: %s."),
++                             strerror(state->error));
++    }
++    else
++    {
++        _cupsLangPrintFilter(stderr, "ERROR",
++                             _("The printer has been offline for at least 30 seconds."));
++    }
++
++    errno = saved_errno;
++}
++
++
+ /*
+  * 'backendLookup()' - Lookup the given host and log addresses.
+  */
+@@ -54,6 +107,7 @@ backendLookup(const char *hostname,	/* I - Hostname */
+ 			addrname[256];	/* Address as string */
+   http_addrlist_t	*addrlist,	/* List of addresses */
+ 			*current;	/* Current address */
++  backend_offline_state_t offline_state = { 0, 0, 0 }; /* Continuous offline tracking */
+ 
+ 
+  /*
+@@ -67,6 +121,7 @@ backendLookup(const char *hostname,	/* I - Hostname */
+ 
+   while ((addrlist = httpAddrGetList(hostname, AF_UNSPEC, portname)) == NULL)
+   {
++    backendNetworkOffline(&offline_state, time(NULL), EHOSTUNREACH);
+     _cupsLangPrintFilter(stderr, "INFO", _("Unable to locate printer \"%s\"."), hostname);
+     sleep(10);
+ 
+@@ -83,6 +138,7 @@ backendLookup(const char *hostname,	/* I - Hostname */
+     }
+   }
+ 
++  backendNetworkOffline(&offline_state, 0, 0);
+   fputs("STATE: -connecting-to-device\n", stderr);
+ 
+  /*
+diff --git a/backend/runloop.c b/backend/runloop.c
+index 5f518f1..3e09056 100644
+--- a/backend/runloop.c
++++ b/backend/runloop.c
+@@ -136,6 +136,9 @@ backendRunLoop(
+     _cups_sccb_t side_cb)		/* I - Side-channel callback */
+ {
+   int		nfds;			/* Maximum file descriptor value + 1 */
++  int ready; /* Number of ready file descriptors */
++  int network_device = addr != NULL && use_bc; /* Is this the socket backend? */
++  backend_offline_state_t network_offline = { 0, 0, 0 }; /* Socket offline tracking */
+   fd_set	input,			/* Input set for reading */
+ 		output;			/* Output set for writing */
+   ssize_t	print_bytes,		/* Print bytes read */
+@@ -224,20 +227,26 @@ backendRunLoop(
+       timeout.tv_sec  = 5;
+       timeout.tv_usec = 0;
+ 
+-      if (select(nfds, &input, &output, NULL, &timeout) < 0)
++      ready = select(nfds, &input, &output, NULL, &timeout);
++      if (ready < 0)
+       {
++        int error = errno;
++
+        /*
+ 	* Pause printing to clear any pending errors...
+ 	*/
+ 
+-	if (errno == ENXIO && offline != 1 && update_state)
++        if (network_device && error != EINTR)
++          backendNetworkOffline(&network_offline, time(NULL), error);
++
++        if (error == ENXIO && offline != 1 && update_state)
+ 	{
+ 	  fputs("STATE: +offline-report\n", stderr);
+ 	  _cupsLangPrintFilter(stderr, "INFO",
+ 	                       _("The printer is not connected."));
+ 	  offline = 1;
+ 	}
+-	else if (errno == EINTR && total_bytes == 0)
++        else if (error == EINTR && total_bytes == 0)
+ 	{
+ 	  fputs("DEBUG: Received an interrupt before any bytes were "
+ 	        "written, aborting.\n", stderr);
+@@ -247,6 +256,10 @@ backendRunLoop(
+ 	sleep(1);
+ 	continue;
+       }
++      else if (ready == 0 && network_device && print_bytes)
++      {
++        backendNetworkOffline(&network_offline, time(NULL) - 5, ETIMEDOUT);
++      }
+     }
+ 
+    /*
+@@ -277,6 +290,8 @@ backendRunLoop(
+ 	        "DEBUG: Received " CUPS_LLFMT " bytes of back-channel data\n",
+ 	        CUPS_LLCAST bc_bytes);
+         cupsBackChannelWrite(bc_buffer, (size_t)bc_bytes, 1.0);
++        if (network_device)
++          backendNetworkOffline(&network_offline, 0, 0);
+       }
+       else if (bc_bytes < 0 && errno != EAGAIN && errno != EINTR)
+       {
+@@ -335,11 +350,16 @@ backendRunLoop(
+     {
+       if ((bytes = write(device_fd, print_ptr, (size_t)print_bytes)) < 0)
+       {
++        int error = errno;
++
++        if (network_device && error != EINTR && error != ENOTTY)
++          backendNetworkOffline(&network_offline, time(NULL), error);
++
+        /*
+         * Write error - bail if we don't see an error we can retry...
+ 	*/
+ 
+-        if (errno == ENOSPC)
++        if (error == ENOSPC)
+ 	{
+ 	  if (paperout != 1 && update_state)
+ 	  {
+@@ -348,7 +368,7 @@ backendRunLoop(
+ 	    paperout = 1;
+ 	  }
+         }
+-	else if (errno == ENXIO)
++        else if (error == ENXIO)
+ 	{
+ 	  if (offline != 1 && update_state)
+ 	  {
+@@ -358,7 +378,7 @@ backendRunLoop(
+ 	    offline = 1;
+ 	  }
+ 	}
+-	else if (errno != EAGAIN && errno != EINTR && errno != ENOTTY)
++        else if (error != EAGAIN && error != EINTR && error != ENOTTY)
+ 	{
+ 	  _cupsLangPrintError("ERROR", _("Unable to write print data"));
+ 	  return (-1);
+@@ -366,6 +386,9 @@ backendRunLoop(
+       }
+       else
+       {
++        if (network_device && bytes > 0)
++          backendNetworkOffline(&network_offline, 0, 0);
++
+         if (paperout && update_state)
+ 	{
+ 	  fputs("STATE: -media-empty-warning\n", stderr);
+diff --git a/backend/socket.c b/backend/socket.c
+index 3e63248..f664ac6 100644
+--- a/backend/socket.c
++++ b/backend/socket.c
+@@ -78,6 +78,7 @@ main(int  argc,				/* I - Number of command-line arguments (6 or 7) */
+ 		have_supplies;		/* Printer supports supply levels? */
+   ssize_t	bytes = 0,		/* Initial bytes read */
+ 		tbytes;			/* Total number of bytes written */
++  backend_offline_state_t offline_state = { 0, 0, 0 }; /* Continuous offline tracking */
+   char		buffer[1024];		/* Initial print buffer */
+ #if defined(HAVE_SIGACTION) && !defined(HAVE_SIGSET)
+   struct sigaction action;		/* Actions for POSIX signals */
+@@ -302,6 +303,8 @@ main(int  argc,				/* I - Number of command-line arguments (6 or 7) */
+       error     = errno;
+       device_fd = -1;
+ 
++      backendNetworkOffline(&offline_state, time(NULL), error);
++
+       if (getenv("CLASS") != NULL)
+       {
+        /*
+@@ -326,7 +329,8 @@ main(int  argc,				/* I - Number of command-line arguments (6 or 7) */
+ 
+       fprintf(stderr, "DEBUG: Connection error: %s\n", strerror(error));
+ 
+-      if (errno == ECONNREFUSED || errno == EHOSTDOWN || errno == EHOSTUNREACH || errno == ETIMEDOUT || errno == ENOTCONN)
++      if (error == ECONNREFUSED || error == EHOSTDOWN ||
++          error == EHOSTUNREACH || error == ETIMEDOUT || error == ENOTCONN)
+       {
+         if (contimeout && (time(NULL) - start_time) > contimeout)
+ 	{
+@@ -369,7 +373,10 @@ main(int  argc,				/* I - Number of command-line arguments (6 or 7) */
+       }
+     }
+     else
++    {
++      backendNetworkOffline(&offline_state, 0, 0);
+       break;
++    }
+   }
+ 
+   fputs("STATE: -connecting-to-device\n", stderr);
