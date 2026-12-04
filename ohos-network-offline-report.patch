@@ -11,7 +11,7 @@ index 72b454a..9a7b5be 100644
  extern int		backendGetDeviceID(int fd, char *device_id,
  			                   int device_id_size,
 diff --git a/backend/ipp.c b/backend/ipp.c
-index b6d1e7a..450b65d 100644
+index b6d1e7a..0950c27 100644
 --- a/backend/ipp.c
 +++ b/backend/ipp.c
 @@ -129,6 +129,8 @@ static const char * const remote_job_states[] =
@@ -103,7 +103,26 @@ index b6d1e7a..450b65d 100644
        ipp_status = cupsLastError();
  
        if (ipp_status == IPP_STATUS_ERROR_NOT_FOUND || ipp_status == IPP_STATUS_ERROR_NOT_POSSIBLE)
-@@ -2481,7 +2495,10 @@ check_printer_state(
+@@ -2418,6 +2432,7 @@ cancel_job(http_t     *http,		/* I - HTTP connection */
+ 	   int        version)		/* I - IPP version */
+ {
+   ipp_t	*request;			/* Cancel-Job request */
++  ipp_t *response;              /* Cancel-Job response */
+ 
+ 
+   _cupsLangPrintFilter(stderr, "INFO", _("Canceling print job."));
+@@ -2437,7 +2452,9 @@ cancel_job(http_t     *http,		/* I - HTTP connection */
+   * Do the request...
+   */
+ 
+-  ippDelete(cupsDoRequest(http, request, resource));
++  response = cupsDoRequest(http, request, resource);
++  report_network_result(http, response);
++  ippDelete(response);
+ }
+ 
+ 
+@@ -2481,7 +2498,10 @@ check_printer_state(
    fprintf(stderr, "DEBUG: IPP/%d.%d %s #%d\n", version / 10, version % 10, ippOpString(ippGetOperation(request)), ippGetRequestId(request));
    debug_attributes(request);
  
@@ -115,7 +134,7 @@ index b6d1e7a..450b65d 100644
    {
      report_printer_state(response);
  
-@@ -2618,10 +2635,22 @@ monitor_printer(
+@@ -2618,10 +2638,22 @@ monitor_printer(
      */
  
      if (httpGetFd(http) < 0)
@@ -139,7 +158,7 @@ index b6d1e7a..450b65d 100644
       /*
        * Connected, so check on the printer state...
        */
-@@ -2670,6 +2699,7 @@ monitor_printer(
+@@ -2670,6 +2702,7 @@ monitor_printer(
        */
  
        response = cupsDoRequest(http, request, monitor->resource);
@@ -147,7 +166,7 @@ index b6d1e7a..450b65d 100644
  
        fprintf(stderr, "DEBUG: (monitor) %s: %s (%s)\n", ippOpString(job_op),
  	      ippErrorString(cupsLastError()), cupsLastErrorString());
-@@ -3595,6 +3625,39 @@ sigterm_handler(int sig)		/* I - Signal */
+@@ -3595,6 +3628,39 @@ sigterm_handler(int sig)		/* I - Signal */
  }
  
  
@@ -187,7 +206,7 @@ index b6d1e7a..450b65d 100644
  /*
   * 'timeout_cb()' - Handle HTTP timeouts.
   */
-@@ -3603,9 +3666,11 @@ static int				/* O - 1 to continue, 0 to cancel */
+@@ -3603,9 +3669,11 @@ static int				/* O - 1 to continue, 0 to cancel */
  timeout_cb(http_t *http,		/* I - Connection to server (unused) */
             void   *user_data)		/* I - User data (unused) */
  {
@@ -201,7 +220,7 @@ index b6d1e7a..450b65d 100644
  }
  
 diff --git a/backend/lpd.c b/backend/lpd.c
-index 989986b..1c05e89 100644
+index 989986b..3a12cdf 100644
 --- a/backend/lpd.c
 +++ b/backend/lpd.c
 @@ -40,6 +40,7 @@
@@ -290,13 +309,11 @@ index 989986b..1c05e89 100644
        }
  
        if (status != 0)
-@@ -1276,9 +1297,17 @@ lpd_write(int     lpd_fd,		/* I - LPD socket */
+@@ -1276,9 +1297,15 @@ lpd_write(int     lpd_fd,		/* I - LPD socket */
    }
  
    if (bytes < 0)
 +  {
-+    int error = errno;
-+
 +    if (!abort_job)
 +      backendNetworkTimeout(&failure_since, time(NULL), 1);
      return (-1);
