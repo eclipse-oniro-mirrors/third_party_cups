@@ -832,13 +832,25 @@ main(int  argc,				/* I - Number of command-line args */
 
     if (!httpCopyCredentials(http, &creds))
     {
-      trust = httpCredentialsGetTrust(creds, hostname);
+      // OHOS: Use the CUPS printer name (from PRINTER env var) as the trust key
+      // instead of hostname, so certificate trust survives IP address changes.
+      const char *printer_name = getenv("PRINTER");
+      trust = httpCredentialsGetTrust(creds, printer_name);
+
+      // OHOS: Persist the certificate presented at trigger time so the
+      // framework can display it and promote it once the user trusts it.
+      if (trusts[trust] && printer_name)
+      {
+        char pending_name[256];
+        snprintf(pending_name, sizeof(pending_name), "%s.pending", printer_name);
+        httpSaveCredentials(NULL, creds, pending_name);
+      }
       httpCredentialsString(creds, credinfo, sizeof(credinfo));
 
       fprintf(stderr, "DEBUG: %s (%s)\n", trust_msgs[trust], cupsLastErrorString());
       fprintf(stderr, "DEBUG: Printer credentials: %s\n", credinfo);
 
-      if (!httpLoadCredentials(NULL, &lcreds, hostname))
+      if (!httpLoadCredentials(NULL, &lcreds, printer_name))
       {
         httpCredentialsString(lcreds, lcredinfo, sizeof(lcredinfo));
 	fprintf(stderr, "DEBUG: Stored credentials: %s\n", lcredinfo);
@@ -861,7 +873,7 @@ main(int  argc,				/* I - Number of command-line args */
         * can detect changes...
         */
 
-        httpSaveCredentials(NULL, creds, hostname);
+        httpSaveCredentials(NULL, creds, printer_name);
       }
 
       httpFreeCredentials(lcreds);

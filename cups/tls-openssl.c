@@ -446,6 +446,7 @@ httpCredentialsGetTrust(
   http_trust_t	trust = HTTP_TRUST_OK;	// Trusted?
   X509		*cert;			// Certificate
   cups_array_t	*tcreds = NULL;		// Trusted credentials
+  int		load_ret;		// Credential load result
   _cups_globals_t *cg = _cupsGlobals();	// Per-thread globals
 
 
@@ -468,7 +469,7 @@ httpCredentialsGetTrust(
   }
 
   // Look this common name up in the default keychains...
-  httpLoadCredentials(NULL, &tcreds, common_name);
+  load_ret = httpLoadCredentials(NULL, &tcreds, common_name);
 
   if (tcreds)
   {
@@ -480,39 +481,21 @@ httpCredentialsGetTrust(
 
     if (strcmp(credentials_str, tcreds_str))
     {
-      // Credentials don't match, let's look at the expiration date of the new
-      // credentials and allow if the new ones have a later expiration...
-      if (!cg->trust_first)
-      {
-        // Do not trust certificates on first use...
-        _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("Trust on first use is disabled."), 1);
-
-        trust = HTTP_TRUST_INVALID;
-      }
-      else if (httpCredentialsGetExpiration(credentials) <= httpCredentialsGetExpiration(tcreds))
-      {
-        // The new credentials are not newly issued...
-        _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("New credentials are older than stored credentials."), 1);
-
-        trust = HTTP_TRUST_INVALID;
-      }
-      else if (!httpCredentialsAreValidForName(credentials, common_name))
-      {
-        // The common name does not match the issued certificate...
-        _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("New credentials are not valid for name."), 1);
-
-        trust = HTTP_TRUST_INVALID;
-      }
-      else if (httpCredentialsGetExpiration(tcreds) < time(NULL))
-      {
-        // Save the renewed credentials...
-	trust = HTTP_TRUST_RENEWED;
-
-        httpSaveCredentials(NULL, credentials, common_name);
-      }
+      // OHOS: Credentials mismatch - always stop and prompt user.
+      // Do not auto-trust renewed/changed certificates.
+      _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("Certificate has changed."), 1);
+      trust = HTTP_TRUST_INVALID;
     }
 
     httpFreeCredentials(tcreds);
+  }
+  else if (load_ret == -2)
+  {
+    // OHOS: A stored credential file exists but is unusable (corrupted,
+    // truncated or unreadable). Fail closed instead of falling back to
+    // trust on first use.
+    _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("Stored credentials are invalid."), 1);
+    trust = HTTP_TRUST_INVALID;
   }
   else if (cg->validate_certs && !httpCredentialsAreValidForName(credentials, common_name))
   {
@@ -554,16 +537,15 @@ httpCredentialsGetTrust(
     }
   }
 
+  // OHOS: Detect expired certificates but still consider them trusted
+  // as long as the credentials string matches the stored credential.
   if (trust == HTTP_TRUST_OK && !cg->expired_certs)
   {
     time_t	curtime;		// Current date/time
 
     time(&curtime);
     if (curtime < http_get_date(cert, 0) || curtime > http_get_date(cert, 1))
-    {
-      _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("Credentials have expired."), 1);
-      trust = HTTP_TRUST_EXPIRED;
-    }
+      fprintf(stderr, "DEBUG: OHOS: Certificate is expired but trusted (credentials matched).\n");
   }
 
   if (trust == HTTP_TRUST_OK && !cg->any_root && cupsArrayCount(credentials) == 1)
@@ -697,7 +679,7 @@ httpCredentialsString(
  * @since CUPS 2.0/OS 10.10@
  */
 
-int					// O - 0 on success, -1 on error
+int					// O - 0 on success, -1 if no file, -2 if file unusable
 httpLoadCredentials(
     const char   *path,			// I  - Keychain/PKCS#12 path
     cups_array_t **credentials,		// IO - Credentials
@@ -726,7 +708,7 @@ httpLoadCredentials(
   http_make_path(filename, sizeof(filename), path, common_name, "crt");
 
   if ((fp = cupsFileOpen(filename, "r")) == NULL)
-    return (-1);
+    return (errno == ENOENT ? -1 : -2);
 
   while (cupsFileGets(fp, line, sizeof(line)))
   {
@@ -818,7 +800,7 @@ httpLoadCredentials(
   if (data)
     free(data);
 
-  return (*credentials ? 0 : -1);
+  return (*credentials ? 0 : -2);
 }
 
 
@@ -1119,6 +1101,7 @@ _httpTLSStart(http_t *http)		// I - Connection to server
 
   // Set TLS options...
   strlcpy(cipherlist, "HIGH:!DH:+DHE", sizeof(cipherlist));
+  strlcat(cipherlist, ":!aNULL", sizeof(cipherlist));
   if ((tls_options & _HTTP_TLS_ALLOW_RC4) && http->mode == _HTTP_MODE_CLIENT)
     strlcat(cipherlist, ":+RC4", sizeof(cipherlist));
   else
@@ -1416,46 +1399,15 @@ http_default_path(
     char   *buffer,			// I - Path buffer
     size_t bufsize)			// I - Size of path buffer
 {
-  _cups_globals_t	*cg = _cupsGlobals();
-					// Pointer to library globals
-
-
-#ifdef _WIN32
-  if (cg->home)
-#else
-  if (cg->home && getuid())
-#endif // _WIN32
-  {
-    snprintf(buffer, bufsize, "%s/.cups", cg->home);
-    if (access(buffer, 0))
-    {
-      DEBUG_printf(("1http_default_path: Making directory \"%s\".", buffer));
-      if (mkdir(buffer, 0700))
-      {
-        DEBUG_printf(("1http_default_path: Failed to make directory: %s", strerror(errno)));
-        return (NULL);
-      }
-    }
-
-    snprintf(buffer, bufsize, "%s/.cups/ssl", cg->home);
-    if (access(buffer, 0))
-    {
-      DEBUG_printf(("1http_default_path: Making directory \"%s\".", buffer));
-      if (mkdir(buffer, 0700))
-      {
-        DEBUG_printf(("1http_default_path: Failed to make directory: %s", strerror(errno)));
-        return (NULL);
-      }
-    }
-  }
-  else
-    strlcpy(buffer, CUPS_SERVERROOT "/ssl", bufsize);
+  // OHOS: always use CUPS_SERVERROOT/ssl for certificate storage,
+  // regardless of uid or HOME. The directory is created at boot by
+  // printservice.cfg with mode 0750 owned by print:print.
+  strlcpy(buffer, CUPS_SERVERROOT "/ssl", bufsize);
 
   DEBUG_printf(("1http_default_path: Using default path \"%s\".", buffer));
 
   return (buffer);
 }
-
 
 //
 // 'http_get_date()' - Get the notBefore or notAfter date of a certificate.

@@ -1,8 +1,8 @@
 diff --git a/backend/ipp.c b/backend/ipp.c
-index 08a41efe..58b98fa0 100644
+index 08a41efe..680ce445 100644
 --- a/backend/ipp.c
 +++ b/backend/ipp.c
-@@ -832,13 +832,16 @@ main(int  argc,				/* I - Number of command-line args */
+@@ -832,13 +832,25 @@ main(int  argc,				/* I - Number of command-line args */
  
      if (!httpCopyCredentials(http, &creds))
      {
@@ -11,6 +11,15 @@ index 08a41efe..58b98fa0 100644
 +      // instead of hostname, so certificate trust survives IP address changes.
 +      const char *printer_name = getenv("PRINTER");
 +      trust = httpCredentialsGetTrust(creds, printer_name);
++
++      // OHOS: Persist the certificate presented at trigger time so the
++      // framework can display it and promote it once the user trusts it.
++      if (trusts[trust] && printer_name)
++      {
++        char pending_name[256];
++        snprintf(pending_name, sizeof(pending_name), "%s.pending", printer_name);
++        httpSaveCredentials(NULL, creds, pending_name);
++      }
        httpCredentialsString(creds, credinfo, sizeof(credinfo));
  
        fprintf(stderr, "DEBUG: %s (%s)\n", trust_msgs[trust], cupsLastErrorString());
@@ -21,7 +30,7 @@ index 08a41efe..58b98fa0 100644
        {
          httpCredentialsString(lcreds, lcredinfo, sizeof(lcredinfo));
  	fprintf(stderr, "DEBUG: Stored credentials: %s\n", lcredinfo);
-@@ -861,7 +864,7 @@ main(int  argc,				/* I - Number of command-line args */
+@@ -861,7 +873,7 @@ main(int  argc,				/* I - Number of command-line args */
          * can detect changes...
          */
  
@@ -31,10 +40,27 @@ index 08a41efe..58b98fa0 100644
  
        httpFreeCredentials(lcreds);
 diff --git a/cups/tls-openssl.c b/cups/tls-openssl.c
-index 9fcbe0af..e1592247 100644
+index 9fcbe0af..8e5d1058 100644
 --- a/cups/tls-openssl.c
 +++ b/cups/tls-openssl.c
-@@ -480,36 +480,10 @@ httpCredentialsGetTrust(
+@@ -446,6 +446,7 @@ httpCredentialsGetTrust(
+   http_trust_t	trust = HTTP_TRUST_OK;	// Trusted?
+   X509		*cert;			// Certificate
+   cups_array_t	*tcreds = NULL;		// Trusted credentials
++  int		load_ret;		// Credential load result
+   _cups_globals_t *cg = _cupsGlobals();	// Per-thread globals
+ 
+ 
+@@ -468,7 +469,7 @@ httpCredentialsGetTrust(
+   }
+ 
+   // Look this common name up in the default keychains...
+-  httpLoadCredentials(NULL, &tcreds, common_name);
++  load_ret = httpLoadCredentials(NULL, &tcreds, common_name);
+ 
+   if (tcreds)
+   {
+@@ -480,40 +481,22 @@ httpCredentialsGetTrust(
  
      if (strcmp(credentials_str, tcreds_str))
      {
@@ -68,14 +94,26 @@ index 9fcbe0af..e1592247 100644
 -
 -        httpSaveCredentials(NULL, credentials, common_name);
 -      }
-+      // OHOS: Credentials mismatch — always stop and prompt user.
++      // OHOS: Credentials mismatch - always stop and prompt user.
 +      // Do not auto-trust renewed/changed certificates.
 +      _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("Certificate has changed."), 1);
 +      trust = HTTP_TRUST_INVALID;
      }
  
      httpFreeCredentials(tcreds);
-@@ -554,16 +528,15 @@ httpCredentialsGetTrust(
+   }
++  else if (load_ret == -2)
++  {
++    // OHOS: A stored credential file exists but is unusable (corrupted,
++    // truncated or unreadable). Fail closed instead of falling back to
++    // trust on first use.
++    _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("Stored credentials are invalid."), 1);
++    trust = HTTP_TRUST_INVALID;
++  }
+   else if (cg->validate_certs && !httpCredentialsAreValidForName(credentials, common_name))
+   {
+     _cupsSetError(IPP_STATUS_ERROR_INTERNAL, _("No stored credentials, not valid for name."), 1);
+@@ -554,16 +537,15 @@ httpCredentialsGetTrust(
      }
    }
  
@@ -95,7 +133,34 @@ index 9fcbe0af..e1592247 100644
    }
  
    if (trust == HTTP_TRUST_OK && !cg->any_root && cupsArrayCount(credentials) == 1)
-@@ -1416,47 +1389,16 @@ http_default_path(
+@@ -697,7 +679,7 @@ httpCredentialsString(
+  * @since CUPS 2.0/OS 10.10@
+  */
+ 
+-int					// O - 0 on success, -1 on error
++int					// O - 0 on success, -1 if no file, -2 if file unusable
+ httpLoadCredentials(
+     const char   *path,			// I  - Keychain/PKCS#12 path
+     cups_array_t **credentials,		// IO - Credentials
+@@ -726,7 +708,7 @@ httpLoadCredentials(
+   http_make_path(filename, sizeof(filename), path, common_name, "crt");
+ 
+   if ((fp = cupsFileOpen(filename, "r")) == NULL)
+-    return (-1);
++    return (errno == ENOENT ? -1 : -2);
+ 
+   while (cupsFileGets(fp, line, sizeof(line)))
+   {
+@@ -818,7 +800,7 @@ httpLoadCredentials(
+   if (data)
+     free(data);
+ 
+-  return (*credentials ? 0 : -1);
++  return (*credentials ? 0 : -2);
+ }
+ 
+ 
+@@ -1416,47 +1398,16 @@ http_default_path(
      char   *buffer,			// I - Path buffer
      size_t bufsize)			// I - Size of path buffer
  {
