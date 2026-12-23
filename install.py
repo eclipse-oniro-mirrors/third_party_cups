@@ -122,6 +122,7 @@ def do_patch(target_dir):
         "backport-CVE-2026-55480.patch",
         "backport-CVE-2026-61702.patch",
         "ohos-network-offline-report.patch",
+        "backport-log-crash.patch",
     ]
 
     for patch in patch_file:
